@@ -34,12 +34,13 @@ LOG = logging.getLogger(__name__)
 # Hosted Bot API currently permits sendVideo multipart uploads up to 50 MB.
 # https://core.telegram.org/bots/api#sendvideo
 TELEGRAM_MAX_FILE_BYTES = 50_000_000
+LOCAL_MAX_FILE_BYTES = 500_000_000
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "expired"})
 HELP = (
     "Пришлите ссылку на видео или пост с фотографиями, либо /download URL.\n"
     "/status ID — статус вашего задания.\n"
     "/cancel ID — отменить ваше задание.\n"
-    "Видео или фотографии придут автоматически, если результат не превышает 50 МБ. "
+    "Видео или фотографии придут автоматически, если результат не превышает {limit} МБ. "
     "Скачивайте только материалы, к которым у вас есть разрешённый доступ."
 )
 
@@ -56,6 +57,19 @@ class BotConfig:
     max_pending_total: int = 100
     monitor_concurrency: int = 4
     poll_interval: float = 3.0
+    local_bot_api: bool = False
+
+    @property
+    def telegram_url(self) -> str:
+        return "http://telegram-bot-api:8081" if self.local_bot_api else "https://api.telegram.org"
+
+    @property
+    def max_file_bytes(self) -> int:
+        return LOCAL_MAX_FILE_BYTES if self.local_bot_api else TELEGRAM_MAX_FILE_BYTES
+
+    @property
+    def limit_mb(self) -> int:
+        return self.max_file_bytes // 1_000_000
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> BotConfig:
@@ -97,7 +111,12 @@ class BotConfig:
             raise ValueError("Telegram pending limits must be positive integers") from None
         if per_user < 1 or total < 1:
             raise ValueError("Telegram pending limits must be positive integers")
+        local = env.get("TELEGRAM_LOCAL", "0")
+        if local not in {"0", "1"}:
+            raise ValueError("TELEGRAM_LOCAL must be 0 or 1")
         return cls(
+            local_bot_api=local == "1",
+            monitor_concurrency=2 if local == "1" else 4,
             token=token,
             allowed_user_ids=allowed,
             api_key=api_key,
@@ -272,7 +291,7 @@ class TelegramAdapter:
 
     async def telegram_call(self, method: str, **kwargs: Any) -> Any:
         response = await self.telegram.post(
-            f"https://api.telegram.org/bot{self.config.token}/{method}", **kwargs
+            f"{self.config.telegram_url}/bot{self.config.token}/{method}", **kwargs
         )
         if response.status_code >= 400:
             raise TelegramError(f"Telegram request failed with HTTP {response.status_code}")
@@ -303,7 +322,7 @@ class TelegramAdapter:
         parts = text.split()
         command = parts[0].split("@", 1)[0].lower()
         if command in {"/start", "/help"}:
-            await self.send_text(chat_id, HELP)
+            await self.send_text(chat_id, HELP.format(limit=self.config.limit_mb))
             return
         if command in {"/status", "/cancel"}:
             if len(parts) != 2:
@@ -341,7 +360,7 @@ class TelegramAdapter:
         except ValueError:
             valid_url = False
         if not valid_url:
-            await self.send_text(chat_id, HELP)
+            await self.send_text(chat_id, HELP.format(limit=self.config.limit_mb))
             return
         update_id = int(update["update_id"])
         # A restarted poll or failed acknowledgment reuses the durable mapping.
@@ -389,7 +408,7 @@ class TelegramAdapter:
         ) as response:
             response.raise_for_status()
             size_header = response.headers.get("content-length")
-            if size_header and int(size_header) > TELEGRAM_MAX_FILE_BYTES:
+            if size_header and int(size_header) > self.config.max_file_bytes:
                 raise OversizeFile()
             header = Message()
             header["content-disposition"] = response.headers.get("content-disposition", "")
@@ -400,7 +419,7 @@ class TelegramAdapter:
                 total = 0
                 async for chunk in response.aiter_bytes():
                     total += len(chunk)
-                    if total > TELEGRAM_MAX_FILE_BYTES:
+                    if total > self.config.max_file_bytes:
                         raise OversizeFile()
                     output.write(chunk)
                 output.seek(0)
@@ -417,13 +436,13 @@ class TelegramAdapter:
                     files={"video" if inline_video else "document": (
                         filename, output, "video/mp4" if inline_video else "application/octet-stream"
                     )},
-                    timeout=httpx.Timeout(180, connect=10),
+                    timeout=httpx.Timeout(900 if self.config.local_bot_api else 180, connect=10),
                 )
 
     async def deliver_album(self, job_id: str, chat_id: int, title: str, output) -> None:
         try:
             with zipfile.ZipFile(output) as archive:
-                members = album_members(archive, TELEGRAM_MAX_FILE_BYTES)
+                members = album_members(archive, self.config.max_file_bytes)
                 start = self.state.delivery_offset(job_id)
                 if not 0 <= start <= len(members):
                     raise ValueError("Invalid album delivery offset")
@@ -478,13 +497,13 @@ class TelegramAdapter:
             return
         if status == "succeeded":
             try:
-                if int(job.get("size_bytes") or 0) > TELEGRAM_MAX_FILE_BYTES:
+                if int(job.get("size_bytes") or 0) > self.config.max_file_bytes:
                     raise OversizeFile()
                 await self.deliver_file(job_id, chat_id, str(job.get("title") or ""))
             except OversizeFile:
                 await self.send_text(
                     chat_id,
-                    f"Задание {job_id} готово, но файл превышает лимит Telegram 50 МБ. "
+                    f"Задание {job_id} готово, но файл превышает лимит отправки {self.config.limit_mb} МБ. "
                     "Обратитесь к администратору сервиса за файлом.",
                 )
         else:
@@ -528,8 +547,8 @@ async def async_main(config: BotConfig) -> None:
     state = BotState(config.database_url, config.instance)
     try:
         async with (
-            httpx.AsyncClient(timeout=30, follow_redirects=False) as api,
-            httpx.AsyncClient(timeout=35, follow_redirects=False) as telegram,
+            httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as api,
+            httpx.AsyncClient(timeout=35, follow_redirects=False, trust_env=False) as telegram,
         ):
             await TelegramAdapter(config, state, api, telegram).run()
     finally:

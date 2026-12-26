@@ -8,9 +8,11 @@ services:
       api: {condition: service_healthy}
       db: {condition: service_healthy}
     read_only: true
-    # Up to four concurrent uploads, each capped at 50 MB.
-    tmpfs: ["/tmp:mode=1777,size=256m"]
-    mem_limit: 512m
+    environment:
+      TELEGRAM_LOCAL: "${TELEGRAM_LOCAL:-0}"
+    # Two local uploads at 500 MB or four hosted uploads at 50 MB.
+    tmpfs: ["/tmp:mode=1777,size=1100m"]
+    mem_limit: 1536m
     cpus: 0.5
     pids_limit: 128
     cap_drop: [ALL]
@@ -21,3 +23,25 @@ services:
         max-size: 10m
         max-file: '3'
     restart: unless-stopped
+  telegram-bot-api:
+    profiles: [local-bot-api]
+    image: downloadbot-telegram-bot-api:local-10.5
+    build: ./deploy/telegram-bot-api
+    env_file:
+      - path: /etc/downloadbot/bot-api.env
+        required: false
+    volumes:
+      - telegram_bot_api_data:/var/lib/telegram-bot-api
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1536m
+    cpus: 1.0
+    pids_limit: 256
+    stop_grace_period: 1m
+    logging:
+      driver: "none"
+    restart: unless-stopped
+
+volumes:
+  telegram_bot_api_data:

@@ -139,6 +139,7 @@ def valid_env():
         ("DOWNLOADBOT_API_URL", "https://user:password@example.com"),
         ("TELEGRAM_MAX_PENDING_TOTAL", "0"),
         ("TELEGRAM_BOT_INSTANCE", "bad/name"),
+        ("TELEGRAM_LOCAL", "https://example.com"),
     ],
 )
 def test_configuration_fails_closed(key, value):
@@ -302,7 +303,7 @@ def test_oversized_file_never_reaches_telegram(harness, monkeypatch, declared_si
     assert adapter.state.pending_count() == 0
     assert len(telegram_requests) == 1
     assert telegram_requests[0].url.path.endswith("/sendMessage")
-    assert "50 МБ" in json.loads(telegram_requests[0].content)["text"]
+    assert "превышает лимит" in json.loads(telegram_requests[0].content)["text"]
 
 
 def image_album(count):
@@ -447,3 +448,33 @@ def test_postgres_state_survives_restart_and_isolates_instances():
         state.db.execute("DELETE FROM bot_jobs WHERE instance IN (%s, %s)", (instance, other_instance))
         state.db.execute("DELETE FROM bot_metadata WHERE instance IN (%s, %s)", (instance, other_instance))
         state.close()
+
+
+@pytest.mark.parametrize("local,limit,host", [
+    ("0", 50, "api.telegram.org"),
+    ("1", 500, "telegram-bot-api"),
+])
+def test_bot_api_mode_and_limits(harness, local, limit, host):
+    adapter, _, requests, set_api, _ = harness
+    adapter.config = BotConfig.from_env({**valid_env(), "TELEGRAM_LOCAL": local})
+    assert adapter.config.max_file_bytes == limit * 1_000_000
+    assert adapter.config.monitor_concurrency == (2 if local == "1" else 4)
+    asyncio.run(adapter.handle_update(update("/help")))
+    assert f"{limit} МБ" in json.loads(requests.pop().content)["text"]
+    for size in (51_104_991, limit * 1_000_000, limit * 1_000_000 + 1):
+        def handler(request):
+            if request.url.path.endswith("/file"):
+                return httpx.Response(200, content=b"video")
+            return httpx.Response(200, json={"status": "succeeded", "size_bytes": size})
+
+        set_api(handler)
+        adapter.state.add_job(str(size), size, 101, 101)
+        asyncio.run(adapter.monitor_once())
+        request = requests.pop()
+        assert request.url.host == host
+        assert request.url.scheme == ("http" if local == "1" else "https")
+        if size <= limit * 1_000_000:
+            assert request.url.path.endswith("/sendVideo")
+        else:
+            assert request.url.path.endswith("/sendMessage")
+            assert f"{limit} МБ" in json.loads(request.content)["text"]

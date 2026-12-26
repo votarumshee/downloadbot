@@ -174,11 +174,53 @@ systemctl enable --now downloadbot-telegram.service
 ```
 
 Контейнер не получает volume с результатами или cookies; документы скачиваются
-через авторизованный внутренний API. Временное хранилище ограничено 256 МБ для
-четырёх параллельных отправок до 50 МБ. PostgreSQL сохраняет offset и принадлежность
+через авторизованный внутренний API. Временное хранилище адаптера ограничено 1100 МиБ
+для четырёх отправок до 50 МБ или двух до 500 МБ. PostgreSQL сохраняет offset и принадлежность
 заданий пользователям. Для закрытого контента требуется импорт сессии технического
 аккаунта и явное разрешение клиенту на использование этого аккаунта; выбор такого
 аккаунта в Telegram пока не реализован.
+
+## Локальный Telegram Bot API
+
+По умолчанию адаптер использует облако. Для локального режима нужны собственные
+[api_id и api_hash](https://core.telegram.org/api/obtaining_api_id) и тот же токен бота.
+Сервер собирается из [исходников Telegram](https://github.com/tdlib/telegram-bot-api)
+и слушает порт 8081 только внутри сети Compose. Каталог с данными сессии и временными
+файлами находится в отдельном закрытом Docker volume. Следите за свободным местом
+вместе с объёмом результатов за весь срок хранения.
+
+1. Выполнить резервирование и подготовку релиза по AGENTS.md. Создать от root
+   файл `/etc/downloadbot/bot-api.env` (0600) только с `TELEGRAM_API_ID` и
+   `TELEGRAM_API_HASH`. Не передавать эти параметры адаптеру. Сохранить исходные
+   настройки для отката. Все команды ниже выполнять от root из /srv/downloadbot.
+
+   ```sh
+   dc() {
+     docker compose --env-file /etc/downloadbot/deployment.env \
+       -f compose.yaml -f deploy/compose.vds.yaml -f deploy/compose.telegram.yaml "$@"
+   }
+   dc --profile local-bot-api config --quiet
+   dc build telegram-bot-api
+   dc up -d --no-deps telegram-bot-api
+   dc exec -T telegram python -c "import socket; socket.create_connection(('telegram-bot-api',8081),5).close()"
+   ```
+
+2. Убедиться, что нет активных передач. Остановить единственный адаптер
+   (`systemctl stop downloadbot-telegram`). Вызвать один раз
+   [logOut](https://core.telegram.org/bots/api#logout) на облачном сервере,
+   проверив `ok` и `result` без печати URL или ответа. До этого шага не выполнять
+   запросы с токеном через локальный сервер. Не запускать второй getUpdates.
+3. В `/etc/downloadbot/deployment.env` задать `TELEGRAM_LOCAL=1`,
+   `COMPOSE_PROFILES=local-bot-api` и `DOWNLOADBOT_MAX_FILE_BYTES=500000000`.
+   Последний параметр применяется ко всем клиентам загрузчика. Обновить API и
+   воркер через `dc up -d --wait api worker`. Проверить локальный getMe и совпадение
+   ID бота. Запустить `systemctl start downloadbot-telegram`. Проверить сервисы,
+   хеши, /readyz и реальную доставку MP4 больше 50 МБ владельцу по AGENTS.md.
+   При следующих обновлениях проверять также `dc ps telegram-bot-api`.
+4. Для возврата остановить адаптер, вызвать logOut через локальный сервер, остановить
+   `dc stop telegram-bot-api`, вернуть прежние настройки и образы. После облачного
+   logOut Telegram запрещает вход в облако на 10 минут. По истечении этого времени
+   проверить облачный getMe и запустить один адаптер. Сохранить volumes и offset.
 
 ### Instagram /share/
 
