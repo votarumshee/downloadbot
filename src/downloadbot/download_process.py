@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import httpx
+
 from .downloader import _MEDIA_EXTENSIONS, DownloadError, public_error
 from .media import prepare_mp4
 from .url_policy import validate_url
@@ -107,6 +109,27 @@ def _duration(info: dict) -> float | None:
     return None
 
 
+def resolve_instagram_share(url: str) -> str:
+    # Only inspect the redirect. Never send account cookies or follow arbitrary targets.
+    try:
+        with httpx.stream("GET", url, headers={"User-Agent": "Mozilla/5.0"},
+                          trust_env=False, follow_redirects=False, timeout=10) as response:
+            if response.status_code == 429:
+                raise public_error("rate_limited")
+            if response.status_code >= 500:
+                raise public_error("network_error")
+            if not response.has_redirect_location:
+                raise public_error("unavailable")
+            target, platform = validate_url(response.headers["location"])
+    except httpx.HTTPError:
+        raise public_error("network_error") from None
+    except (ValueError, httpx.InvalidURL):
+        raise public_error("unavailable") from None
+    if platform != "instagram" or urlsplit(target).path.startswith("/share/"):
+        raise public_error("unavailable")
+    return target
+
+
 def perform_download(config: dict) -> dict:
     from yt_dlp import YoutubeDL
     from yt_dlp.downloader.external import FFmpegFD
@@ -120,6 +143,8 @@ def perform_download(config: dict) -> dict:
     all_plugins_loaded.value = True
     plugin_dirs.value = []
     url, platform = validate_url(config["url"])
+    if platform == "instagram" and urlsplit(url).path.startswith("/share/"):
+        url = resolve_instagram_share(url)
     if platform == "vimeo" and not config.get("cookie_file") and urlsplit(url).hostname == "vimeo.com":
         # Vimeo's website API currently requires login even for public videos;
         # its public embed player remains a supported anonymous entry point.

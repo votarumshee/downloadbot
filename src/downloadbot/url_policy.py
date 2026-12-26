@@ -49,7 +49,7 @@ def validate_url(url: str) -> tuple[str, str]:
         if match:
             return f"https://x.com/i/status/{match[1]}", "x"
     elif host in {"instagram.com", "www.instagram.com", "m.instagram.com"}:
-        match = re.fullmatch(r"/(p|reel|tv)/([^/]+)", path)
+        match = re.fullmatch(r"/(p|reel|tv|share)/([^/]+)", path)
         if match and _POST_ID.fullmatch(match[2]):
             return f"https://www.instagram.com/{match[1]}/{match[2]}/", "instagram"
     elif host in {"vimeo.com", "www.vimeo.com", "player.vimeo.com"}:
